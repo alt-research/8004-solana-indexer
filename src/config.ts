@@ -376,6 +376,8 @@ export const config = {
   verifyRecoveryCycles: parseInt(process.env.VERIFY_RECOVERY_CYCLES || "10", 10),
   // Max ORPHANED records to re-check per recovery run
   verifyRecoveryBatchSize: parseInt(process.env.VERIFY_RECOVERY_BATCH_SIZE || "50", 10),
+  // Max finalized agent assets to check for Core burn tombstones per cycle
+  verifyLifecycleBatchSize: parseInt(process.env.VERIFY_LIFECYCLE_BATCH_SIZE || "500", 10),
 } as const;
 
 export function validateConfig(): void {
@@ -442,6 +444,10 @@ export function validateConfig(): void {
 
   if (config.verifyRecoveryBatchSize < 1 || config.verifyRecoveryBatchSize > 1000) {
     throw new Error("VERIFY_RECOVERY_BATCH_SIZE must be between 1 and 1000");
+  }
+
+  if (config.verifyLifecycleBatchSize < 1 || config.verifyLifecycleBatchSize > 5000) {
+    throw new Error("VERIFY_LIFECYCLE_BATCH_SIZE must be between 1 and 5000");
   }
 
   if (config.graphqlStatsCacheTtlMs < 1000 || config.graphqlStatsCacheTtlMs > 3600000) {

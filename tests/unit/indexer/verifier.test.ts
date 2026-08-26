@@ -12,6 +12,7 @@ vi.mock("../../../src/config.js", () => ({
     verifyMaxRetries: 3,
     verifyRecoveryCycles: 10,
     verifyRecoveryBatchSize: 50,
+    verifyLifecycleBatchSize: 500,
     maxSupportedTransactionVersion: 0,
   },
 }));
@@ -32,6 +33,7 @@ vi.mock("../../../src/logger.js", () => {
 });
 
 vi.mock("../../../src/utils/pda.js", () => ({
+  MPL_CORE_PROGRAM_ID: new PublicKey("CoREENxT6tW1HoK8ypY1SxRMZTcVPm7R94rH4PZNhX7d"),
   getAgentPda: vi.fn((asset: PublicKey) => {
     return [asset, 255];
   }),
@@ -629,6 +631,48 @@ describe("DataVerifier", () => {
           data: { agentId: 7n },
         }),
       );
+    });
+  });
+
+  describe("verifyAgentLifecycles", () => {
+    const coreProgram = new PublicKey("CoREENxT6tW1HoK8ypY1SxRMZTcVPm7R94rH4PZNhX7d");
+
+    it("marks a Core burn tombstone without treating valid assets as burned", async () => {
+      const burnedId = AGENT_KEY.toBase58();
+      const activeId = VALIDATOR_KEY.toBase58();
+      mockPrisma.agent.findMany.mockResolvedValue([{ id: burnedId }, { id: activeId }]);
+      mockConnection.getMultipleAccountsInfo.mockResolvedValue([
+        { owner: coreProgram, data: Buffer.from([0]) },
+        { owner: coreProgram, data: Buffer.from([1, 1, 1]) },
+      ]);
+
+      const verifier = new DataVerifier(mockConnection, mockPrisma, null);
+      (verifier as any).isRunning = true;
+      await (verifier as any).verifyAgentLifecycles();
+
+      expect(mockPrisma.agent.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: burnedId },
+          data: expect.objectContaining({ isBurned: true }),
+        })
+      );
+      expect(mockPrisma.agent.update).toHaveBeenCalledWith({
+        where: { id: activeId },
+        data: { lifecycleCheckedAt: expect.any(Date) },
+      });
+      expect(verifier.getStats().agentsBurned).toBe(1);
+    });
+
+    it("keeps lifecycle state unchanged when the RPC batch fails", async () => {
+      mockPrisma.agent.findMany.mockResolvedValue([{ id: AGENT_KEY.toBase58() }]);
+      mockConnection.getMultipleAccountsInfo.mockRejectedValue(new Error("RPC unavailable"));
+
+      const verifier = new DataVerifier(mockConnection, mockPrisma, null);
+      (verifier as any).isRunning = true;
+      await (verifier as any).verifyAgentLifecycles();
+
+      expect(mockPrisma.agent.update).not.toHaveBeenCalled();
+      expect(verifier.getStats().skippedRpcErrors).toBe(1);
     });
   });
 

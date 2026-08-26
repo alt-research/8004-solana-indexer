@@ -142,6 +142,7 @@ export function buildWhereClause(
   entityType: 'agent' | 'feedback' | 'response' | 'revocation' | 'validation' | 'metadata',
   filter: Record<string, unknown> | undefined | null,
   startParamIndex?: number,
+  includeBurned = false,
 ): WhereClause {
   const conditions: string[] = [];
   const params: unknown[] = [];
@@ -266,6 +267,9 @@ export function buildWhereClause(
 
   const statusCol = entityType === 'validation' ? 'chain_status' : 'status';
   conditions.push(`${statusCol} != 'ORPHANED'`);
+  if (entityType === 'agent' && !includeBurned) {
+    conditions.push('a.is_burned = false');
+  }
 
   const sql = conditions.length > 0
     ? `WHERE ${conditions.join(' AND ')}`

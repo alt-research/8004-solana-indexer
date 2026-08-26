@@ -190,6 +190,9 @@ CREATE TABLE agents (
   status TEXT DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'FINALIZED', 'ORPHANED')),
   verified_at TIMESTAMPTZ,
   verified_slot BIGINT,
+  is_burned BOOLEAN NOT NULL DEFAULT FALSE,
+  burned_at TIMESTAMPTZ,
+  lifecycle_checked_at TIMESTAMPTZ,
   CHECK (status = 'ORPHANED' OR agent_id IS NOT NULL)
 );
 
@@ -288,6 +291,10 @@ CREATE INDEX idx_agents_col_creator_active ON agents(canonical_col, creator, cre
   WHERE status != 'ORPHANED' AND canonical_col <> '';
 CREATE INDEX idx_agents_wallet ON agents(agent_wallet);
 CREATE INDEX idx_agents_status ON agents(status) WHERE status = 'PENDING';
+CREATE INDEX idx_agents_lifecycle_check ON agents(lifecycle_checked_at ASC NULLS FIRST, asset ASC)
+WHERE status = 'FINALIZED' AND is_burned = FALSE;
+CREATE INDEX idx_agents_graphql_active_created_asset ON agents(created_at DESC, asset DESC)
+WHERE status != 'ORPHANED' AND is_burned = FALSE;
 CREATE INDEX idx_agents_creator ON agents(creator);
 CREATE INDEX idx_agents_parent_asset ON agents(parent_asset);
 CREATE INDEX idx_agents_parent_active ON agents(parent_asset, created_at DESC, asset DESC)
@@ -847,6 +854,7 @@ SELECT
 FROM agents
 WHERE trust_tier >= 2
   AND status != 'ORPHANED'
+  AND is_burned = FALSE
 ORDER BY sort_key DESC, asset ASC;
 
 -- Agent reputation summary used by REST clients
@@ -907,7 +915,8 @@ SELECT
 FROM agents a
 LEFT JOIN feedback_stats fs ON fs.asset = a.asset
 LEFT JOIN validation_stats vs ON vs.asset = a.asset
-WHERE a.status != 'ORPHANED';
+WHERE a.status != 'ORPHANED'
+  AND a.is_burned = FALSE;
 
 -- Collection stats
 CREATE OR REPLACE VIEW collection_stats
@@ -920,7 +929,7 @@ SELECT
   COUNT(f.id) FILTER (WHERE f.status != 'ORPHANED') AS total_feedbacks,
   AVG(f.score) FILTER (WHERE f.status != 'ORPHANED') AS avg_score
 FROM collections c
-LEFT JOIN agents a ON c.collection = a.collection
+LEFT JOIN agents a ON c.collection = a.collection AND a.is_burned = FALSE
 LEFT JOIN feedbacks f ON a.asset = f.asset
 GROUP BY c.collection, c.registry_type, c.authority;
 
@@ -928,12 +937,12 @@ GROUP BY c.collection, c.registry_type, c.authority;
 CREATE OR REPLACE VIEW global_stats
 WITH (security_invoker = true) AS
 SELECT
-  (SELECT COUNT(*) FROM agents WHERE status != 'ORPHANED') AS total_agents,
+  (SELECT COUNT(*) FROM agents WHERE status != 'ORPHANED' AND is_burned = FALSE) AS total_agents,
   (SELECT COUNT(*) FROM collection_pointers) AS total_collections,
   (SELECT COUNT(*) FROM feedbacks WHERE status != 'ORPHANED') AS total_feedbacks,
-  (SELECT COUNT(*) FROM agents WHERE status != 'ORPHANED' AND trust_tier = 4) AS platinum_agents,
-  (SELECT COUNT(*) FROM agents WHERE status != 'ORPHANED' AND trust_tier = 3) AS gold_agents,
-  (SELECT ROUND(AVG(quality_score), 0) FROM agents WHERE status != 'ORPHANED' AND feedback_count > 0) AS avg_quality;
+  (SELECT COUNT(*) FROM agents WHERE status != 'ORPHANED' AND is_burned = FALSE AND trust_tier = 4) AS platinum_agents,
+  (SELECT COUNT(*) FROM agents WHERE status != 'ORPHANED' AND is_burned = FALSE AND trust_tier = 3) AS gold_agents,
+  (SELECT ROUND(AVG(quality_score), 0) FROM agents WHERE status != 'ORPHANED' AND is_burned = FALSE AND feedback_count > 0) AS avg_quality;
 
 -- Verification stats (reorg resilience)
 CREATE OR REPLACE VIEW verification_stats

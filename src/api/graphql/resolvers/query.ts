@@ -58,6 +58,7 @@ const AGENT_SELECT_WITH_DIGESTS = `a.asset,
                           a.diversity_ratio,
                           a.sort_key,
                           a.status,
+                          a.is_burned,
                           a.verified_at,
                           a.created_at,
                           a.updated_at,
@@ -327,16 +328,17 @@ async function fetchAggregatedStats(ctx: GraphQLContext): Promise<AggregatedStat
     tags: string[] | null;
   }>(
     `SELECT
-       (SELECT COUNT(*)::text FROM agents WHERE status != 'ORPHANED') AS total_agents,
+       (SELECT COUNT(*)::text FROM agents WHERE status != 'ORPHANED' AND is_burned = FALSE) AS total_agents,
        (SELECT COUNT(*)::text FROM feedbacks WHERE status != 'ORPHANED') AS total_feedback,
        (SELECT COUNT(*)::text
         FROM collection_pointers) AS total_collections,
-       (SELECT COUNT(*)::text FROM agents WHERE status != 'ORPHANED' AND trust_tier = 4) AS platinum_agents,
-       (SELECT COUNT(*)::text FROM agents WHERE status != 'ORPHANED' AND trust_tier = 3) AS gold_agents,
+       (SELECT COUNT(*)::text FROM agents WHERE status != 'ORPHANED' AND is_burned = FALSE AND trust_tier = 4) AS platinum_agents,
+       (SELECT COUNT(*)::text FROM agents WHERE status != 'ORPHANED' AND is_burned = FALSE AND trust_tier = 3) AS gold_agents,
        (
          SELECT ROUND(AVG(quality_score))::integer
          FROM agents
          WHERE status != 'ORPHANED'
+           AND is_burned = FALSE
            AND feedback_count > 0
        ) AS avg_quality,
        COALESCE((
@@ -418,6 +420,7 @@ export const queryResolvers = {
         first?: number; skip?: number; after?: string;
         where?: Record<string, unknown>;
         orderBy?: string; orderDirection?: string;
+        includeBurned?: boolean;
       },
       ctx: GraphQLContext
     ) {
@@ -429,7 +432,7 @@ export const queryResolvers = {
       assertNoMixedCursorOffset(args.after, skip);
       assertCursorOrderCompatibility(args.after, orderCol);
 
-      const where = buildWhereClause('agent', args.where);
+      const where = buildWhereClause('agent', args.where, undefined, args.includeBurned === true);
       const params = [...where.params];
       let paramIdx = where.paramIndex;
 
@@ -1034,7 +1037,7 @@ export const queryResolvers = {
          FROM agents a
          LEFT JOIN agent_digest_cache adc ON adc.agent_id = a.asset
          WHERE a.trust_tier >= 2
-           AND ($1::boolean OR status != 'ORPHANED')
+           AND ($1::boolean OR (a.status != 'ORPHANED' AND a.is_burned = FALSE))
            AND ($2::text[] IS NULL OR a.collection = ANY($2::text[]))
          ORDER BY a.sort_key DESC, a.asset ASC
          LIMIT $3::int`,
@@ -1135,6 +1138,7 @@ export const queryResolvers = {
            FROM agent_digest_cache
          ) adc ON adc.agent_id = a.asset
          WHERE a.status != 'ORPHANED'
+         AND a.is_burned = FALSE
          AND (a.nft_name ILIKE $1 ESCAPE '\\' OR a.asset ILIKE $1 ESCAPE '\\' OR a.owner ILIKE $1 ESCAPE '\\')
          ORDER BY a.created_at DESC
          LIMIT $2::int`,
@@ -1283,6 +1287,7 @@ export const queryResolvers = {
       const sql = `SELECT COUNT(*)::text AS count
                    FROM agents
                    WHERE status != 'ORPHANED'
+                     AND is_burned = FALSE
                      AND ${collectionPredicate}
                      AND creator = $2::text`;
 
@@ -1340,6 +1345,7 @@ export const queryResolvers = {
                      FROM agent_digest_cache
                    ) adc ON adc.agent_id = a.asset
                    WHERE a.status != 'ORPHANED'
+                     AND a.is_burned = FALSE
                      AND ${collectionPredicate}
                      AND a.creator = $2::text
                    ORDER BY ${orderCol} ${dir}, a.asset ${dir}
@@ -1383,6 +1389,7 @@ export const queryResolvers = {
          ) adc ON adc.agent_id = a.asset
          WHERE a.parent_asset = $1::text
            AND a.status != 'ORPHANED'
+           AND a.is_burned = FALSE
          ORDER BY a.created_at DESC, a.asset DESC
          LIMIT $2::int OFFSET $3::int`,
         [parentAsset, first, skip]
@@ -1420,6 +1427,7 @@ export const queryResolvers = {
            FROM agents a
            WHERE a.asset = $1::text
              AND a.status != 'ORPHANED'
+             AND a.is_burned = FALSE
            UNION ALL
            SELECT
              p.asset,
@@ -1429,6 +1437,7 @@ export const queryResolvers = {
            FROM agents p
            INNER JOIN lineage l ON l.parent_asset = p.asset
            WHERE p.status != 'ORPHANED'
+             AND p.is_burned = FALSE
              AND l.depth < $2::int
              AND NOT (p.asset = ANY(l.path))
          )
@@ -1458,7 +1467,8 @@ export const queryResolvers = {
            FROM agent_digest_cache
          ) adc ON adc.agent_id = a.asset
          WHERE a.asset = ANY($1::text[])
-           AND a.status != 'ORPHANED'`,
+           AND a.status != 'ORPHANED'
+           AND a.is_burned = FALSE`,
         [assets]
       );
       const byAsset = new Map(agentRows.map((row) => [row.asset, row]));
@@ -1500,6 +1510,7 @@ export const queryResolvers = {
            FROM agents a
            WHERE a.asset = $1::text
              AND a.status != 'ORPHANED'
+             AND a.is_burned = FALSE
            UNION ALL
            SELECT
              c.asset,
@@ -1509,6 +1520,7 @@ export const queryResolvers = {
            FROM agents c
            INNER JOIN tree t ON c.parent_asset = t.asset
            WHERE c.status != 'ORPHANED'
+             AND c.is_burned = FALSE
              AND t.depth < $2::int
              AND NOT (c.asset = ANY(t.path))
          )
@@ -1538,7 +1550,8 @@ export const queryResolvers = {
                           FROM agent_digest_cache
                         ) adc ON adc.agent_id = a.asset
                         WHERE a.asset = ANY($1::text[])
-                          AND a.status != 'ORPHANED'`;
+                          AND a.status != 'ORPHANED'
+                          AND a.is_burned = FALSE`;
       const { rows: agentRows } = await ctx.pool.query<AgentRow>(agentSql, [assets]);
       const byAsset = new Map(agentRows.map((row) => [row.asset, row]));
 
@@ -1583,6 +1596,7 @@ export const queryResolvers = {
                    WHERE m.key LIKE '\\_uri:%' ESCAPE '\\'
                      AND m.status != 'ORPHANED'
                      AND a.status != 'ORPHANED'
+                     AND a.is_burned = FALSE
                      ${assetSql}
                    GROUP BY m.asset
                    ORDER BY latest_updated_at DESC NULLS LAST, m.asset DESC

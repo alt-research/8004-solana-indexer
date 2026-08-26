@@ -378,6 +378,7 @@ describe("API_MODE=both behavior", () => {
       expect(prisma.agent.count).toHaveBeenCalledWith({
         where: {
           status: { not: "ORPHANED" },
+          isBurned: false,
           creator,
           OR: [
             { collectionPointer: `c1:${BARE_COLLECTION_CID}` },
@@ -410,6 +411,7 @@ describe("API_MODE=both behavior", () => {
         expect.objectContaining({
           where: {
             status: { not: "ORPHANED" },
+            isBurned: false,
             creator,
             OR: [
               { collectionPointer: `c1:${BARE_COLLECTION_CID}` },
@@ -904,6 +906,7 @@ describe("API_MODE=both behavior", () => {
       expect(upstreamUrl.pathname).toBe("/rest/v1/agents");
       expect(upstreamUrl.searchParams.get("limit")).toBe("1");
       expect(upstreamUrl.searchParams.get("status")).toBe("neq.ORPHANED");
+      expect(upstreamUrl.searchParams.get("is_burned")).toBe("eq.false");
       const upstreamInit = upstreamCall?.[1] as RequestInit | undefined;
       expect(upstreamInit?.method).toBe("GET");
       const forwardedHeaders = new Headers(upstreamInit?.headers);
@@ -932,6 +935,7 @@ describe("API_MODE=both behavior", () => {
       const includeOrphanedUrl = new URL(includeOrphanedUrlRaw as string);
       expect(includeOrphanedUrl.searchParams.get("includeOrphaned")).toBeNull();
       expect(includeOrphanedUrl.searchParams.get("status")).toBeNull();
+      expect(includeOrphanedUrl.searchParams.get("is_burned")).toBeNull();
 
       const collectionPointerCallStart = fetchSpy.mock.calls.length;
       const collectionPointerRes = await fetch(

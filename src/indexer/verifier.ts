@@ -9,7 +9,7 @@
  * to detect reorgs and orphaned data.
  */
 
-import { Connection, PublicKey, Commitment } from "@solana/web3.js";
+import { AccountInfo, Commitment, Connection, PublicKey } from "@solana/web3.js";
 import { PrismaClient } from "@prisma/client";
 import { Pool } from "pg";
 import { config } from "../config.js";
@@ -42,6 +42,7 @@ import {
   getRegistryConfigPda,
   computeKeyHash,
   parseAssetPubkey,
+  MPL_CORE_PROGRAM_ID,
 } from "../utils/pda.js";
 
 const logger = createChildLogger("verifier");
@@ -108,6 +109,7 @@ type ChainType = 'feedback' | 'response' | 'revoke';
 interface VerificationStats {
   agentsVerified: number;
   agentsOrphaned: number;
+  agentsBurned: number;
   feedbacksVerified: number;
   feedbacksOrphaned: number;
   responsesVerified: number;
@@ -135,6 +137,7 @@ export class DataVerifier {
   private stats: VerificationStats = {
     agentsVerified: 0,
     agentsOrphaned: 0,
+    agentsBurned: 0,
     feedbacksVerified: 0,
     feedbacksOrphaned: 0,
     responsesVerified: 0,
@@ -264,6 +267,8 @@ export class DataVerifier {
         }
       }
 
+      await this.verifyAgentLifecycles();
+
       const duration = Date.now() - startTime;
       this.stats.lastRunAt = new Date();
       this.stats.lastRunDurationMs = duration;
@@ -271,6 +276,7 @@ export class DataVerifier {
       logger.info({
         duration,
         agents: this.stats.agentsVerified,
+        burnedAgents: this.stats.agentsBurned,
         feedbacks: this.stats.feedbacksVerified,
         validations: this.stats.validationsVerified,
         skippedRpcErrors: this.stats.skippedRpcErrors,
@@ -436,6 +442,114 @@ export class DataVerifier {
     if (finalizedAgentIds.length > 0) {
       await this.backfillAgentIds(finalizedAgentIds);
     }
+  }
+
+  private async verifyAgentLifecycles(): Promise<void> {
+    let agents: Array<{ id: string }>;
+
+    if (this.prisma) {
+      agents = await this.prisma.agent.findMany({
+        where: { status: "FINALIZED", isBurned: false },
+        orderBy: [{ lifecycleCheckedAt: "asc" }, { id: "asc" }],
+        take: config.verifyLifecycleBatchSize,
+        select: { id: true },
+      });
+    } else if (this.pool) {
+      const result = await this.pool.query(
+        `SELECT asset AS id
+         FROM agents
+         WHERE status = 'FINALIZED' AND is_burned = FALSE
+         ORDER BY lifecycle_checked_at ASC NULLS FIRST, asset ASC
+         LIMIT $1`,
+        [config.verifyLifecycleBatchSize]
+      );
+      agents = result.rows;
+    } else {
+      return;
+    }
+
+    if (agents.length === 0) return;
+
+    const accounts = await this.batchFetchAccounts(
+      agents.map((agent) => agent.id),
+      "finalized"
+    );
+    const now = new Date();
+
+    for (const agent of agents) {
+      if (!this.isRunning) break;
+
+      const account = accounts.get(agent.id);
+      if (account === undefined) {
+        this.stats.skippedRpcErrors++;
+        continue;
+      }
+
+      if (!this.isRecognizedCoreAssetState(account)) {
+        logger.warn(
+          {
+            agentId: agent.id,
+            accountExists: account !== null,
+            owner: account?.owner.toBase58(),
+            dataLength: account?.data.length,
+            discriminator: account?.data[0],
+          },
+          "Agent asset lifecycle state is inconclusive"
+        );
+        continue;
+      }
+
+      const burned = this.isBurnedCoreAsset(account);
+      if (this.prisma) {
+        await this.prisma.agent.update({
+          where: { id: agent.id },
+          data: burned
+            ? {
+                isBurned: true,
+                burnedAt: now,
+                lifecycleCheckedAt: now,
+                updatedAt: now,
+              }
+            : { lifecycleCheckedAt: now },
+        });
+      } else if (this.pool) {
+        if (burned) {
+          await this.pool.query(
+            `UPDATE agents
+             SET is_burned = TRUE,
+                 burned_at = $1,
+                 lifecycle_checked_at = $1,
+                 updated_at = $1
+             WHERE asset = $2 AND is_burned = FALSE`,
+            [now.toISOString(), agent.id]
+          );
+        } else {
+          await this.pool.query(
+            `UPDATE agents SET lifecycle_checked_at = $1 WHERE asset = $2`,
+            [now.toISOString(), agent.id]
+          );
+        }
+      }
+
+      if (burned) {
+        this.stats.agentsBurned++;
+        logger.info({ agentId: agent.id }, "Agent Core asset marked burned");
+      }
+    }
+  }
+
+  private isRecognizedCoreAssetState(account: AccountInfo<Buffer> | null): boolean {
+    if (!account || !account.owner.equals(MPL_CORE_PROGRAM_ID)) return false;
+    return account.data.length > 0 && (account.data[0] === 0 || account.data[0] === 1);
+  }
+
+  private isBurnedCoreAsset(account: AccountInfo<Buffer> | null): boolean {
+    return Boolean(
+      account
+      && account.owner.equals(MPL_CORE_PROGRAM_ID)
+      && account.data.length === 1
+      && account.data[0] === 0
+    );
   }
 
   private async verifyValidations(cutoffSlot: bigint): Promise<void> {
@@ -1518,6 +1632,39 @@ export class DataVerifier {
           if (!this.isRunning) break;
           const exists = await this.verifyWithRetry(pk, commitment);
           results.set(pk, exists);
+        }
+      }
+    }
+
+    return results;
+  }
+
+  private async batchFetchAccounts(
+    pubkeys: string[],
+    commitment: Commitment = "finalized"
+  ): Promise<Map<string, AccountInfo<Buffer> | null | undefined>> {
+    const results = new Map<string, AccountInfo<Buffer> | null | undefined>();
+    const batchSize = 100;
+
+    for (let i = 0; i < pubkeys.length; i += batchSize) {
+      if (!this.isRunning) break;
+      const batch = pubkeys.slice(i, i + batchSize);
+
+      try {
+        const accounts = await this.connection.getMultipleAccountsInfo(
+          batch.map((pubkey) => new PublicKey(pubkey)),
+          { commitment }
+        );
+        for (let index = 0; index < batch.length; index++) {
+          results.set(batch[index], accounts[index]);
+        }
+      } catch (error: any) {
+        logger.warn(
+          { batchSize: batch.length, error: error.message },
+          "Agent lifecycle batch check failed"
+        );
+        for (const pubkey of batch) {
+          results.set(pubkey, undefined);
         }
       }
     }

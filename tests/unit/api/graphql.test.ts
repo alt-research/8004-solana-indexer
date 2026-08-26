@@ -121,7 +121,14 @@ describe('Filter Builder', () => {
   it('builds empty filter with orphaned exclusion', () => {
     const result = buildWhereClause('agent', null);
     expect(result.sql).toContain("status != 'ORPHANED'");
+    expect(result.sql).toContain('a.is_burned = false');
     expect(result.params).toHaveLength(0);
+  });
+
+  it('can include burned agents for lifecycle synchronization', () => {
+    const result = buildWhereClause('agent', null, undefined, true);
+    expect(result.sql).toContain("status != 'ORPHANED'");
+    expect(result.sql).not.toContain('a.is_burned = false');
   });
 
   it('builds agent filter with owner', () => {
@@ -1102,7 +1109,7 @@ describe('Query Aggregated Stats Cache', () => {
     expect(result.totalAgents).toBe('2');
     expect(query).toHaveBeenCalledTimes(1);
     const [sql] = query.mock.calls[0] as [string, unknown[]];
-    expect(sql).toContain("(SELECT COUNT(*)::text FROM agents WHERE status != 'ORPHANED') AS total_agents");
+    expect(sql).toContain("(SELECT COUNT(*)::text FROM agents WHERE status != 'ORPHANED' AND is_burned = FALSE) AS total_agents");
     expect(sql).toContain('FROM collection_pointers');
     expect(sql).not.toContain('MAX(agent_id)');
   });

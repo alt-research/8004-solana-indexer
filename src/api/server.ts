@@ -875,6 +875,8 @@ type AgentApiRow = Pick<
   | 'rawAvgScore'
   | 'agentId'
   | 'status'
+  | 'isBurned'
+  | 'burnedAt'
   | 'verifiedAt'
   | 'verifiedSlot'
   | 'createdAt'
@@ -1032,6 +1034,8 @@ function mapAgentToApi(a: AgentApiRow, overrides?: AgentFeedbackCountOverride): 
     event_ordinal: a.eventOrdinal,
     tx_signature: a.createdTxSignature,
     status: a.status,
+    is_burned: a.isBurned,
+    burned_at: a.burnedAt?.toISOString() || null,
     verified_at: a.verifiedAt?.toISOString() || null,
     verified_slot: a.verifiedSlot !== null ? Number(a.verifiedSlot) : null,
     created_at: a.createdAt.toISOString(),
@@ -1164,6 +1168,8 @@ type PoolAgentApiRow = {
   raw_avg_score: string | number | null;
   agent_id: string | number | null;
   status: string | null;
+  is_burned: boolean;
+  burned_at: string | Date | null;
   verified_at: string | Date | null;
   verified_slot: string | number | null;
   created_at: string | Date | null;
@@ -1256,6 +1262,8 @@ function buildPoolAgentSelect(alias = 'a'): string {
           ${alias}.raw_avg_score,
           ${alias}.agent_id,
           ${alias}.status,
+          ${alias}.is_burned,
+          ${alias}.burned_at,
           ${alias}.verified_at,
           ${alias}.verified_slot,
           ${alias}.created_at,
@@ -1288,6 +1296,10 @@ function buildPoolStatusPredicate(
   return '';
 }
 
+function buildPoolAgentLifecyclePredicate(req: Request, alias: string): string {
+  return includeHistoricalAgents(req) ? '' : ` AND ${alias}.is_burned = false`;
+}
+
 function mapPoolAgentToApi(row: PoolAgentApiRow, overrides?: AgentFeedbackCountOverride): Record<string, unknown> {
   return {
     asset: row.asset,
@@ -1317,6 +1329,8 @@ function mapPoolAgentToApi(row: PoolAgentApiRow, overrides?: AgentFeedbackCountO
     event_ordinal: row.event_ordinal,
     tx_signature: row.tx_signature,
     status: row.status,
+    is_burned: row.is_burned,
+    burned_at: isoStringOrNull(row.burned_at),
     verified_at: isoStringOrNull(row.verified_at),
     verified_slot: numericValue(row.verified_slot),
     created_at: isoStringOrNull(row.created_at),
@@ -1405,6 +1419,17 @@ function buildStatusFilter(
 
 function isInvalidStatus(filter: ReturnType<typeof buildStatusFilter>): filter is { _invalid: true } {
   return filter !== undefined && '_invalid' in filter;
+}
+
+function includeHistoricalAgents(req: Request): boolean {
+  return safeQueryString(req.query.includeOrphaned) === 'true';
+}
+
+function withAgentLifecycleFilter(
+  req: Request,
+  where: Prisma.AgentWhereInput = {}
+): Prisma.AgentWhereInput {
+  return includeHistoricalAgents(req) ? where : { ...where, isBurned: false };
 }
 
 const PROXY_RESPONSE_HEADER_ALLOWLIST = [
@@ -1673,7 +1698,10 @@ async function fetchFallbackGlobalStats(
   includeOrphaned: boolean,
 ): Promise<Array<Record<string, number | null>>> {
   const agentParams = new URLSearchParams({ select: 'asset' });
-  if (!includeOrphaned) agentParams.append('status', 'neq.ORPHANED');
+  if (!includeOrphaned) {
+    agentParams.append('status', 'neq.ORPHANED');
+    agentParams.append('is_burned', 'eq.false');
+  }
 
   const feedbackParams = new URLSearchParams({ select: 'id' });
   if (!includeOrphaned) feedbackParams.append('status', 'neq.ORPHANED');
@@ -2204,10 +2232,11 @@ export function createApiServer(options: ApiServerOptions): Express {
           params.delete('includeOrphaned');
           if (!params.has('status') && !includeOrphaned) {
             params.append('status', 'neq.ORPHANED');
-            upstreamQuery = params.toString();
-          } else {
-            upstreamQuery = params.toString();
           }
+          if (!includeOrphaned && !params.has('is_burned')) {
+            params.append('is_burned', 'eq.false');
+          }
+          upstreamQuery = params.toString();
         } else if (REST_PROXY_STATUS_DEFAULT_PATHS.has(upstreamPathname)) {
           const params = new URLSearchParams(upstreamRawQuery);
           const includeOrphaned = params.get('includeOrphaned') === 'true';
@@ -2388,7 +2417,7 @@ export function createApiServer(options: ApiServerOptions): Express {
         res.json([]);
         return;
       }
-      const where: Prisma.AgentWhereInput = { ...statusFilter };
+      const where: Prisma.AgentWhereInput = withAgentLifecycleFilter(req, { ...statusFilter });
       if (id) where.id = id;
       if (agentId !== undefined) where.agentId = agentId;
       if (blockSlotFilter !== undefined) where.createdSlot = blockSlotFilter;
@@ -2468,12 +2497,13 @@ export function createApiServer(options: ApiServerOptions): Express {
 
         const params: unknown[] = [parentAsset];
         const statusSql = buildPoolStatusPredicate(statusFilter, params, 'a.status');
+        const lifecycleSql = buildPoolAgentLifecyclePredicate(req, 'a');
         params.push(limit, offset);
 
         const { rows } = await options.pool.query<PoolAgentApiRow>(
           `SELECT ${buildPoolAgentSelect('a')}
            FROM agents a
-           WHERE a.parent_asset = $1::text${statusSql}
+           WHERE a.parent_asset = $1::text${statusSql}${lifecycleSql}
            ORDER BY a.created_at DESC, a.asset DESC
            LIMIT $${params.length - 1}::int OFFSET $${params.length}::int`,
           params
@@ -2498,7 +2528,10 @@ export function createApiServer(options: ApiServerOptions): Express {
         return;
       }
 
-      const where: Prisma.AgentWhereInput = { ...statusFilter, parentAsset };
+      const where: Prisma.AgentWhereInput = withAgentLifecycleFilter(req, {
+        ...statusFilter,
+        parentAsset,
+      });
       const children = await prisma.agent.findMany({
         where,
         orderBy: [
@@ -2550,6 +2583,8 @@ export function createApiServer(options: ApiServerOptions): Express {
         const treeParams: unknown[] = [rootAsset, maxDepth, includeRoot];
         const baseStatusSql = buildPoolStatusPredicate(statusFilter, treeParams, 'a.status');
         const recursiveStatusSql = buildPoolStatusPredicate(statusFilter, treeParams, 'c.status');
+        const baseLifecycleSql = buildPoolAgentLifecyclePredicate(req, 'a');
+        const recursiveLifecycleSql = buildPoolAgentLifecyclePredicate(req, 'c');
         treeParams.push(limit, offset);
 
         const { rows } = await options.pool.query<PoolAgentTreeNodeRow>(
@@ -2560,7 +2595,7 @@ export function createApiServer(options: ApiServerOptions): Express {
                ARRAY[a.asset]::text[] AS path,
                0 AS depth
              FROM agents a
-             WHERE a.asset = $1::text${baseStatusSql}
+             WHERE a.asset = $1::text${baseStatusSql}${baseLifecycleSql}
              UNION ALL
              SELECT
                c.asset,
@@ -2569,7 +2604,7 @@ export function createApiServer(options: ApiServerOptions): Express {
                t.depth + 1
              FROM agents c
              INNER JOIN tree t ON c.parent_asset = t.asset
-             WHERE t.depth < $2::int${recursiveStatusSql}
+             WHERE t.depth < $2::int${recursiveStatusSql}${recursiveLifecycleSql}
                AND NOT (c.asset = ANY(t.path))
            )
            SELECT asset, parent_asset, path, depth
@@ -2632,7 +2667,7 @@ export function createApiServer(options: ApiServerOptions): Express {
       }
 
       const root = await prisma.agent.findFirst({
-        where: { ...statusFilter, id: rootAsset },
+        where: withAgentLifecycleFilter(req, { ...statusFilter, id: rootAsset }),
       });
       if (!root) {
         res.json([]);
@@ -2647,10 +2682,10 @@ export function createApiServer(options: ApiServerOptions): Express {
       let frontier: string[] = [root.id];
       for (let depth = 1; depth <= maxDepth && frontier.length > 0; depth++) {
         const children = await prisma.agent.findMany({
-          where: {
+          where: withAgentLifecycleFilter(req, {
             ...statusFilter,
             parentAsset: { in: frontier },
-          },
+          }),
           orderBy: [
             { createdAt: 'asc' },
             { id: 'asc' },
@@ -2716,6 +2751,8 @@ export function createApiServer(options: ApiServerOptions): Express {
         const lineageParams: unknown[] = [asset, MAX_TREE_DEPTH * 4, includeSelf];
         const baseStatusSql = buildPoolStatusPredicate(statusFilter, lineageParams, 'a.status');
         const recursiveStatusSql = buildPoolStatusPredicate(statusFilter, lineageParams, 'p.status');
+        const baseLifecycleSql = buildPoolAgentLifecyclePredicate(req, 'a');
+        const recursiveLifecycleSql = buildPoolAgentLifecyclePredicate(req, 'p');
         const { rows } = await options.pool.query<PoolAgentTreeNodeRow>(
           `WITH RECURSIVE lineage AS (
              SELECT
@@ -2724,7 +2761,7 @@ export function createApiServer(options: ApiServerOptions): Express {
                ARRAY[a.asset]::text[] AS path,
                0 AS depth
              FROM agents a
-             WHERE a.asset = $1::text${baseStatusSql}
+             WHERE a.asset = $1::text${baseStatusSql}${baseLifecycleSql}
              UNION ALL
              SELECT
                p.asset,
@@ -2733,7 +2770,7 @@ export function createApiServer(options: ApiServerOptions): Express {
                l.depth + 1
              FROM agents p
              INNER JOIN lineage l ON l.parent_asset = p.asset
-             WHERE l.depth < $2::int${recursiveStatusSql}
+             WHERE l.depth < $2::int${recursiveStatusSql}${recursiveLifecycleSql}
                AND NOT (p.asset = ANY(l.path))
            )
            SELECT asset, parent_asset, path, depth
@@ -2790,7 +2827,7 @@ export function createApiServer(options: ApiServerOptions): Express {
         seen.add(cursorAsset);
 
         const lineageNode: AgentApiRow | null = await prisma.agent.findFirst({
-          where: { ...statusFilter, id: cursorAsset },
+          where: withAgentLifecycleFilter(req, { ...statusFilter, id: cursorAsset }),
         });
         if (!lineageNode) break;
 
@@ -3782,6 +3819,7 @@ export function createApiServer(options: ApiServerOptions): Express {
         const includeOrphaned = safeQueryString(req.query.includeOrphaned) === 'true';
         if (status?.value) params.set('status', `${status.op}.${status.value}`);
         else if (!includeOrphaned) params.set('status', 'neq.ORPHANED');
+        if (!includeOrphaned) params.set('is_burned', 'eq.false');
 
         const upstreamHeaders = buildSupabaseProxyHeaders(req);
         upstreamHeaders.set('prefer', 'count=exact');
@@ -3822,7 +3860,7 @@ export function createApiServer(options: ApiServerOptions): Express {
         return;
       }
 
-      const where: Prisma.AgentWhereInput = { ...statusFilter };
+      const where: Prisma.AgentWhereInput = withAgentLifecycleFilter(req, { ...statusFilter });
       const collectionPointerVariantsList = collectionPointerVariants(col);
       if (collectionPointerVariantsList.length > 1) {
         where.OR = collectionPointerVariantsList.map((value) => ({ collectionPointer: value }));
@@ -3882,6 +3920,7 @@ export function createApiServer(options: ApiServerOptions): Express {
         const includeOrphaned = safeQueryString(req.query.includeOrphaned) === 'true';
         if (status?.value) params.set('status', `${status.op}.${status.value}`);
         else if (!includeOrphaned) params.set('status', 'neq.ORPHANED');
+        if (!includeOrphaned) params.set('is_burned', 'eq.false');
 
         const upstreamRes = await fetch(`${supabaseRestBaseUrl}/agents?${params.toString()}`, {
           method: 'GET',
@@ -3900,7 +3939,7 @@ export function createApiServer(options: ApiServerOptions): Express {
         return;
       }
 
-      const where: Prisma.AgentWhereInput = { ...statusFilter };
+      const where: Prisma.AgentWhereInput = withAgentLifecycleFilter(req, { ...statusFilter });
       const collectionPointerVariantsList = collectionPointerVariants(col);
       if (collectionPointerVariantsList.length > 1) {
         where.OR = collectionPointerVariantsList.map((value) => ({ collectionPointer: value }));
@@ -3976,12 +4015,12 @@ export function createApiServer(options: ApiServerOptions): Express {
         if (collection) {
           const agentWhere: Prisma.AgentWhereInput = includeOrphaned
             ? { collection }
-            : { collection, status: { not: 'ORPHANED' } };
+            : { collection, status: { not: 'ORPHANED' }, isBurned: false };
           const feedbackWhere: Prisma.FeedbackWhereInput = includeOrphaned
             ? { agent: { collection } }
             : {
                 status: { not: 'ORPHANED' },
-                agent: { collection, status: { not: 'ORPHANED' } },
+                agent: { collection, status: { not: 'ORPHANED' }, isBurned: false },
               };
           const registryWhere: Prisma.RegistryWhereInput = includeOrphaned
             ? { collection }
@@ -4040,7 +4079,7 @@ export function createApiServer(options: ApiServerOptions): Express {
                 LEFT JOIN (
                   SELECT collection, COUNT(*) as agent_count
                   FROM "Agent"
-                  WHERE status != 'ORPHANED'
+                  WHERE status != 'ORPHANED' AND "isBurned" = false
                   GROUP BY collection
                 ) agent_stats ON agent_stats.collection = r.collection
                 LEFT JOIN (
@@ -4049,6 +4088,7 @@ export function createApiServer(options: ApiServerOptions): Express {
                   JOIN "Agent" a ON a.id = f."agentId"
                   WHERE f.status != 'ORPHANED'
                     AND a.status != 'ORPHANED'
+                    AND a."isBurned" = false
                   GROUP BY a.collection
                 ) feedback_stats ON feedback_stats.collection = r.collection
                 WHERE r.status != 'ORPHANED'
@@ -4076,10 +4116,12 @@ export function createApiServer(options: ApiServerOptions): Express {
         };
 
         const activeCollectionsClause = includeOrphaned ? '' : `WHERE c.status != 'ORPHANED'`;
-        const activeAgentFilter = includeOrphaned ? '' : `WHERE status != 'ORPHANED'`;
+        const activeAgentFilter = includeOrphaned
+          ? ''
+          : `WHERE status != 'ORPHANED' AND is_burned = false`;
         const activeFeedbackFilter = includeOrphaned
           ? ''
-          : `WHERE f.status != 'ORPHANED' AND a.status != 'ORPHANED'`;
+          : `WHERE f.status != 'ORPHANED' AND a.status != 'ORPHANED' AND a.is_burned = false`;
 
         if (collection) {
           const rows = await options.pool.query<PoolCollectionStatsRow>(
@@ -4237,7 +4279,9 @@ export function createApiServer(options: ApiServerOptions): Express {
         }
       }
 
-      const agentWhere: Prisma.AgentWhereInput = includeOrphaned ? {} : { status: { not: 'ORPHANED' } };
+      const agentWhere: Prisma.AgentWhereInput = includeOrphaned
+        ? {}
+        : { status: { not: 'ORPHANED' }, isBurned: false };
       const feedbackWhere: Prisma.FeedbackWhereInput = includeOrphaned ? {} : { status: { not: 'ORPHANED' } };
       const [totalAgents, totalFeedbacks, totalCollections, platinumAgents, goldAgents, avgQuality] = await Promise.all([
         prisma.agent.count({ where: agentWhere }),
@@ -4686,7 +4730,7 @@ export function createApiServer(options: ApiServerOptions): Express {
           where: {
             trustTier: { gte: 2 },
             ...(collection ? { collection } : {}),
-            ...(includeOrphaned ? {} : { status: { not: 'ORPHANED' } }),
+            ...(includeOrphaned ? {} : { status: { not: 'ORPHANED' }, isBurned: false }),
           },
           select: {
             id: true,
@@ -4750,6 +4794,7 @@ export function createApiServer(options: ApiServerOptions): Express {
            FROM agents
            WHERE trust_tier >= 2
              AND ($1::boolean OR status != 'ORPHANED')
+             AND ($1::boolean OR is_burned = false)
              AND ($2::text[] IS NULL OR collection = ANY($2::text[]))
            ORDER BY sort_key DESC, asset ASC
            LIMIT $3::int`,
@@ -4833,6 +4878,8 @@ export function createApiServer(options: ApiServerOptions): Express {
              a.raw_avg_score,
              a.agent_id,
              a.status,
+             a.is_burned,
+             a.burned_at,
              a.verified_at,
              a.verified_slot,
              a.created_at,
@@ -4846,6 +4893,7 @@ export function createApiServer(options: ApiServerOptions): Express {
            WHERE a.trust_tier >= $1
              AND ($2::text IS NULL OR a.collection = $2)
              AND ($3::boolean OR a.status != 'ORPHANED')
+             AND ($3::boolean OR a.is_burned = false)
              AND ($4::bigint IS NULL OR a.sort_key < $4)
            ORDER BY a.sort_key DESC, a.asset ASC
            LIMIT $5`,
@@ -4861,7 +4909,7 @@ export function createApiServer(options: ApiServerOptions): Express {
         where: {
           trustTier: { gte: minTier },
           ...(collection ? { collection } : {}),
-          ...(includeOrphaned ? {} : { status: { not: 'ORPHANED' } }),
+          ...(includeOrphaned ? {} : { status: { not: 'ORPHANED' }, isBurned: false }),
         },
         select: {
           id: true,
@@ -4885,6 +4933,8 @@ export function createApiServer(options: ApiServerOptions): Express {
           feedbackCount: true,
           rawAvgScore: true,
           agentId: true,
+          isBurned: true,
+          burnedAt: true,
           status: true,
           verifiedAt: true,
           verifiedSlot: true,

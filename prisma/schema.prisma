@@ -50,6 +50,9 @@ model Agent {
   status       String    @default("PENDING") // PENDING | FINALIZED | ORPHANED
   verifiedAt   DateTime?
   verifiedSlot BigInt?
+  isBurned     Boolean   @default(false)
+  burnedAt     DateTime?
+  lifecycleCheckedAt DateTime?
 
   // Relations
   metadata    AgentMetadata[]
@@ -66,6 +69,7 @@ model Agent {
   @@index([parentAsset, status])
   @@index([registry])
   @@index([status])
+  @@index([isBurned, lifecycleCheckedAt])
 }
 
 // Canonical collection registry (from c1:<cid>)

@@ -92,6 +92,9 @@ export const agentResolvers = {
     updatedAt(parent: AgentRow) {
       return toUnixTimestamp(parent.updated_at);
     },
+    isBurned(parent: AgentRow) {
+      return parent.is_burned;
+    },
     async registrationFile(parent: AgentRow, _args: unknown, _ctx: GraphQLContext) {
       return { _asset: parent.asset };
     },

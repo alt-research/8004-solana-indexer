@@ -24,6 +24,7 @@ export interface AgentRow {
   diversity_ratio: number | null;
   sort_key: string | null;
   status: string;
+  is_burned: boolean;
   verified_at: string | null;
   created_at: string;
   updated_at: string;
@@ -225,6 +226,7 @@ function createAgentByIdLoader(pool: Pool) {
               a.diversity_ratio,
               a.sort_key,
               a.status,
+              a.is_burned,
               a.verified_at,
               a.created_at,
               a.updated_at,

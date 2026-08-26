@@ -144,6 +144,7 @@ type Agent {
   lastActivity: BigInt
   createdAt: BigInt!
   updatedAt: BigInt!
+  isBurned: Boolean!
   registrationFile: AgentRegistrationFile
   feedback(
     first: Int = 100
@@ -421,6 +422,7 @@ type Query {
     where: AgentFilter
     orderBy: AgentOrderBy
     orderDirection: OrderDirection
+    includeBurned: Boolean = false
   ): [Agent!]!
   feedback(id: ID!): Feedback
   feedbacks(
